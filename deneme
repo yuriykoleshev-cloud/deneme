@@ -1,0 +1,720 @@
+import clickhouse_connect
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
+import json
+import requests
+import re
+from collections import defaultdict
+import time
+
+# Telegram Bot Token
+TOKEN = "8245644040:AAG2Hl0o1Js1NBdCAzrayaCNmfeMvoeXIDY"
+
+# ClickHouse connection config
+CH_CONFIG = {
+    'host': 'yzhntbwi6o.europe-west4.gcp.clickhouse.cloud',
+    'port': 8443,
+    'username': 'default',
+    'password': 'F1RW_W.Hs9YNv',
+    'secure': True
+}
+
+# Plisio Payment Config
+PLISIO_CONFIG = {
+    'api_key': 'mzE9WwyybunOe39sLuW9marRWt7wy_6JI9xSTT0iA_mXZzfXirSEqZN1jLopJrjt',  # https://plisio.net'ten alın
+    'api_url': 'https://plisio.net/api/v1/invoices/new',
+    'callback_url': 'https://your-domain.com/plisio/callback',
+    'demo_mode': False  # Test için True, production'da False
+}
+
+# Payment Plans
+PAYMENT_PLANS = {
+    'basic': {
+        'name': '🔹 Basic Plan',
+        'price': 10.00,
+        'searches': 100,
+        'duration_days': 30,
+        'description': '100 searches/month'
+    },
+    'premium': {
+        'name': '💎 Premium Plan',
+        'price': 25.00,
+        'searches': 500,
+        'duration_days': 30,
+        'description': '500 searches/month + Priority'
+    },
+    'unlimited': {
+        'name': '👑 Unlimited Plan',
+        'price': 50.00,
+        'searches': -1,
+        'duration_days': 30,
+        'description': 'Unlimited searches + All features'
+    }
+}
+
+# GetContact API config
+GETCONTACT_API = {
+    'url': 'https://get-contact-premium.p.rapidapi.com/gcontact',
+    'api_key': 'GCONTACT_c0f5c29fc1b13380',
+    'headers': {
+        'x-rapidapi-key': '48300164a8mshf807383775f04cbp1ef978jsnaf8285010bce',
+        'x-rapidapi-host': 'get-contact-premium.p.rapidapi.com'
+    }
+}
+
+# Global variables
+TABLE_CACHE = {}
+COUNTRY_GROUPS = {}
+user_search_db = {}
+user_last_search = {}
+user_getcontact_mode = {}
+user_subscriptions = {}
+user_pending_payments = {}
+
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
+
+def get_client():
+    """Create ClickHouse client"""
+    return clickhouse_connect.get_client(**CH_CONFIG)
+
+def clean_phone_number(phone):
+    """Clean phone number"""
+    if not phone:
+        return None
+    cleaned = ''.join(filter(str.isdigit, str(phone)))
+    return cleaned if cleaned else None
+
+def create_plisio_invoice(user_id, plan_key, amount):
+    """Create Plisio payment invoice"""
+    # DEMO MODE - Simulates payment
+    if PLISIO_CONFIG.get('demo_mode', True):
+        order_id = f"DEMO_user_{user_id}_plan_{plan_key}_{int(time.time())}"
+        return {
+            'success': True,
+            'invoice_url': 'https://plisio.net/demo',  # Demo URL
+            'txn_id': f'demo_txn_{int(time.time())}',
+            'order_id': order_id,
+            'demo': True
+        }
+    
+    # REAL MODE - Actual Plisio API
+    try:
+        order_id = f"user_{user_id}_plan_{plan_key}_{int(time.time())}"
+        
+        # Minimal required parameters for Plisio
+        params = {
+            'api_key': PLISIO_CONFIG['api_key'],
+            'order_name': PAYMENT_PLANS[plan_key]['name'],
+            'order_number': order_id,
+            'source_currency': 'USD',
+            'source_amount': str(amount),  # String format
+            'currency': 'BTC',  # Cryptocurrency to receive
+            'email': f'user{user_id}@tg.bot'
+        }
+        
+        # Add callback URL only if provided
+        if PLISIO_CONFIG.get('callback_url') and 'your-domain' not in PLISIO_CONFIG['callback_url']:
+            params['callback_url'] = PLISIO_CONFIG['callback_url']
+        
+        print(f"🔍 Plisio API Request: {params}")
+        
+        # Retry logic - 3 attempts with increasing timeout
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                timeout = 30 if attempt == 0 else 45  # Increase timeout on retry
+                print(f"⏳ Attempt {attempt + 1}/{max_retries} (timeout: {timeout}s)")
+                
+                response = requests.get(
+                    PLISIO_CONFIG['api_url'], 
+                    params=params, 
+                    timeout=timeout
+                )
+                
+                print(f"📡 Plisio Response Status: {response.status_code}")
+                print(f"📡 Plisio Response Body: {response.text[:500]}")
+                
+                if response.status_code == 200:
+                    result = response.json()
+                    print(f"📊 Plisio Result Status: {result.get('status')}")
+                    
+                    if result.get('status') == 'success':
+                        return {
+                            'success': True,
+                            'invoice_url': result['data']['invoice_url'],
+                            'txn_id': result['data']['txn_id'],
+                            'order_id': order_id
+                        }
+                    else:
+                        # Return error from Plisio
+                        error_msg = result.get('data', {}).get('message', 'Unknown error')
+                        return {'success': False, 'error': f'Plisio: {error_msg}'}
+                else:
+                    return {'success': False, 'error': f'HTTP {response.status_code}: {response.text[:200]}'}
+                
+            except requests.exceptions.Timeout:
+                print(f"⏱️ Timeout on attempt {attempt + 1}")
+                if attempt == max_retries - 1:
+                    # Last attempt failed
+                    return {'success': False, 'error': 'Plisio API timeout after 3 attempts. Please try again later.'}
+                # Wait before retry
+                time.sleep(2)
+                continue
+            
+            except requests.exceptions.RequestException as e:
+                print(f"❌ Request error on attempt {attempt + 1}: {str(e)}")
+                if attempt == max_retries - 1:
+                    return {'success': False, 'error': f'Network error: {str(e)}'}
+                time.sleep(2)
+                continue
+            
+    except Exception as e:
+        print(f"❌ Plisio Exception: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        return {'success': False, 'error': f'Exception: {str(e)}'}
+
+def check_user_subscription(user_id):
+    """Check user subscription status"""
+    if user_id not in user_subscriptions:
+        return {'active': False, 'searches_left': 0}
+    sub = user_subscriptions[user_id]
+    if time.time() > sub.get('expires', 0):
+        return {'active': False, 'searches_left': 0, 'expired': True}
+    searches_left = sub.get('searches_left', 0)
+    if searches_left == -1:
+        return {'active': True, 'unlimited': True, 'plan': sub.get('plan')}
+    if searches_left > 0:
+        return {'active': True, 'searches_left': searches_left, 'plan': sub.get('plan')}
+    return {'active': False, 'searches_left': 0}
+
+def use_search_credit(user_id):
+    """Deduct one search"""
+    if user_id in user_subscriptions:
+        sub = user_subscriptions[user_id]
+        if sub.get('searches_left', 0) > 0:
+            user_subscriptions[user_id]['searches_left'] -= 1
+
+def detect_country_from_table(table_name):
+    """Detect country from table name"""
+    table_lower = table_name.lower()
+    if 'leads_mexico' in table_lower or 'mexico' in table_lower:
+        return 'mexico'
+    if 'france' in table_lower or 'french' in table_lower:
+        return 'france'
+    if 'india' in table_lower or 'indian' in table_lower:
+        return 'india'
+    if 'israel' in table_lower or 'israeli' in table_lower:
+        return 'israel'
+    if 'turkey' in table_lower or 'turkish' in table_lower:
+        return 'turkey'
+    if 'germany' in table_lower or 'german' in table_lower:
+        return 'germany'
+    if 'spain' in table_lower or 'spanish' in table_lower:
+        return 'spain'
+    if 'italy' in table_lower or 'italian' in table_lower:
+        return 'italy'
+    if 'canada' in table_lower or 'canadian' in table_lower:
+        return 'canada'
+    if 'brazil' in table_lower or 'brazilian' in table_lower:
+        return 'brazil'
+    if 'uk' in table_lower or 'britain' in table_lower:
+        return 'uk'
+    if 'usa' in table_lower or 'america' in table_lower:
+        return 'usa'
+    if re.match(r'^fr\d*$', table_lower) or table_lower == 'fr':
+        return 'france'
+    if re.match(r'^in\d*$', table_lower):
+        return 'india'
+    if re.match(r'^il\d*$', table_lower):
+        return 'israel'
+    if table_lower == 'leads':
+        return 'usa'
+    return 'other'
+
+def get_contact_info(phone_number):
+    """Get GetContact info"""
+    try:
+        clean_phone = clean_phone_number(phone_number)
+        if not clean_phone:
+            return {"error": "Invalid phone"}
+        querystring = {"data": clean_phone, "api_key": GETCONTACT_API['api_key']}
+        response = requests.get(GETCONTACT_API['url'], headers=GETCONTACT_API['headers'], 
+                              params=querystring, timeout=30)
+        if response.status_code == 200:
+            return response.json()
+        return {"error": f"API Error: {response.status_code}"}
+    except requests.exceptions.Timeout:
+        return {"error": "Timeout (30s)"}
+    except Exception as e:
+        return {"error": str(e)}
+
+# ============================================================================
+# TABLE DISCOVERY & ANALYSIS
+# ============================================================================
+
+def analyze_table_structure(table_name):
+    """Analyze table structure"""
+    client = get_client()
+    try:
+        columns_result = client.query(f"DESCRIBE TABLE `{table_name}`")
+        columns = {}
+        for row in columns_result.result_rows:
+            col_name = row[0]
+            columns[col_name.lower()] = {'name': col_name, 'type': row[1]}
+        
+        categorized = {
+            'name_cols': [], 'phone_cols': [], 'email_cols': [],
+            'address_cols': [], 'city_cols': [], 'id_cols': [], 'other_cols': []
+        }
+        
+        for col_lower, col_info in columns.items():
+            col_name = col_info['name']
+            if any(x in col_lower for x in ['name', 'first', 'last', 'nombre']):
+                categorized['name_cols'].append(col_name)
+            elif any(x in col_lower for x in ['phone', 'tel', 'mobile']):
+                categorized['phone_cols'].append(col_name)
+            elif 'email' in col_lower or 'mail' in col_lower:
+                categorized['email_cols'].append(col_name)
+            elif any(x in col_lower for x in ['address', 'street']):
+                categorized['address_cols'].append(col_name)
+            elif any(x in col_lower for x in ['city', 'ciudad', 'town']):
+                categorized['city_cols'].append(col_name)
+            elif 'id' in col_lower:
+                categorized['id_cols'].append(col_name)
+            else:
+                categorized['other_cols'].append(col_name)
+        
+        return {'columns': columns, 'categorized': categorized, 'total_columns': len(columns)}
+    finally:
+        client.close()
+
+def discover_all_tables():
+    """Discover all tables"""
+    global TABLE_CACHE, COUNTRY_GROUPS
+    client = get_client()
+    try:
+        tables_result = client.query("SHOW TABLES")
+        all_tables = [row[0] for row in tables_result.result_rows]
+        print(f"🔍 Discovered {len(all_tables)} tables")
+        
+        TABLE_CACHE = {}
+        COUNTRY_GROUPS = defaultdict(list)
+        
+        for table in all_tables:
+            try:
+                print(f"   Analyzing: {table}...")
+                structure = analyze_table_structure(table)
+                country = detect_country_from_table(table)
+                TABLE_CACHE[table] = {
+                    'country': country,
+                    'structure': structure,
+                    'row_count': client.query(f"SELECT count() FROM `{table}`").result_rows[0][0]
+                }
+                COUNTRY_GROUPS[country].append(table)
+                print(f"      ✓ {table}: {country.upper()} - {TABLE_CACHE[table]['row_count']:,} rows")
+            except Exception as e:
+                print(f"      ✗ {table}: Error - {str(e)}")
+        
+        print(f"\n📊 Country Groups:")
+        for country, tables in COUNTRY_GROUPS.items():
+            total_rows = sum(TABLE_CACHE[t]['row_count'] for t in tables if t in TABLE_CACHE)
+            print(f"   {country.upper()}: {len(tables)} table(s), {total_rows:,} total rows")
+    finally:
+        client.close()
+
+def build_smart_query(table_name, query_text, limit=None):
+    """Build smart query"""
+    if table_name not in TABLE_CACHE:
+        return None
+    structure = TABLE_CACHE[table_name]['structure']
+    categorized = structure['categorized']
+    all_columns = list(structure['columns'].keys())
+    limit_clause = f"LIMIT {limit}" if limit else ""
+    conditions = []
+    
+    is_email = '@' in query_text
+    is_phone = clean_phone_number(query_text) and len(clean_phone_number(query_text)) >= 7
+    
+    if is_email and categorized['email_cols']:
+        for col in categorized['email_cols']:
+            conditions.append(f"lower(`{col}`) LIKE lower('%{query_text}%')")
+    elif is_phone and categorized['phone_cols']:
+        phone = clean_phone_number(query_text)
+        for col in categorized['phone_cols']:
+            conditions.append(f"`{col}` LIKE '%{phone}%')")
+    else:
+        parts = query_text.split()
+        if len(parts) >= 2 and len(categorized['name_cols']) >= 2:
+            first, last = parts[0], ' '.join(parts[1:])
+            for i in range(len(categorized['name_cols']) - 1):
+                col1, col2 = categorized['name_cols'][i], categorized['name_cols'][i+1]
+                conditions.append(f"(lower(`{col1}`) LIKE lower('%{first}%') AND lower(`{col2}`) LIKE lower('%{last}%'))")
+        elif categorized['name_cols']:
+            for col in categorized['name_cols']:
+                conditions.append(f"lower(`{col}`) LIKE lower('%{query_text}%')")
+        if not conditions:
+            for col in all_columns:
+                if 'String' in structure['columns'][col]['type']:
+                    conditions.append(f"lower(`{col}`) LIKE lower('%{query_text}%')")
+    
+    if not conditions:
+        return None
+    where_clause = ' OR '.join(conditions)
+    return f"SELECT * FROM `{table_name}` WHERE {where_clause} {limit_clause}"
+
+def format_smart_result(table_name, result, index):
+    """Format result"""
+    if table_name not in TABLE_CACHE:
+        return f"Result #{index}"
+    structure = TABLE_CACHE[table_name]['structure']
+    categorized = structure['categorized']
+    columns = list(structure['columns'].keys())
+    country = TABLE_CACHE[table_name]['country']
+    
+    flags = {'usa': '🇺🇸', 'mexico': '🇲🇽', 'france': '🇫🇷', 'india': '🇮🇳',
+             'israel': '🇮🇱', 'turkey': '🇹🇷', 'uk': '🇬🇧', 'germany': '🇩🇪',
+             'other': '🌐'}
+    flag = flags.get(country, '🌐')
+    
+    data_map = {}
+    for i, col in enumerate(columns):
+        if i < len(result):
+            data_map[col] = result[i]
+    
+    lines = [f"{flag} <b>{country.upper()} - {table_name} #{index}</b>", "━━━━━━━━━━━━━━━━━━━━━━━━"]
+    displayed = []
+    
+    for col in categorized['name_cols'][:3]:
+        if col in data_map and data_map[col]:
+            lines.append(f"👤 <b>{structure['columns'][col]['name']}:</b> {str(data_map[col])[:100]}")
+            displayed.append(col)
+    for col in categorized['phone_cols'][:2]:
+        if col in data_map and data_map[col]:
+            lines.append(f"📱 <b>{structure['columns'][col]['name']}:</b> {str(data_map[col])[:50]}")
+            displayed.append(col)
+    for col in categorized['email_cols'][:1]:
+        if col in data_map and data_map[col]:
+            lines.append(f"📧 <b>{structure['columns'][col]['name']}:</b> {str(data_map[col])[:100]}")
+            displayed.append(col)
+    for col in categorized['city_cols'][:2]:
+        if col in data_map and data_map[col]:
+            lines.append(f"🏙️ <b>{structure['columns'][col]['name']}:</b> {str(data_map[col])[:50]}")
+            displayed.append(col)
+    
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+    return '\n'.join(lines)
+
+# ============================================================================
+# TELEGRAM HANDLERS
+# ============================================================================
+
+async def show_pricing(update_or_query, context: ContextTypes.DEFAULT_TYPE):
+    """Show pricing"""
+    # Handle both Update and CallbackQuery
+    if hasattr(update_or_query, 'effective_user'):
+        # It's an Update object
+        user_id = update_or_query.effective_user.id
+        is_callback = False
+        query = None
+    else:
+        # It's a CallbackQuery object
+        user_id = update_or_query.from_user.id
+        is_callback = True
+        query = update_or_query
+    
+    sub_status = check_user_subscription(user_id)
+    
+    pricing_text = "💰 <b>Pricing Plans</b>\n\n"
+    if sub_status['active']:
+        if sub_status.get('unlimited'):
+            pricing_text += f"✅ <b>Active:</b> {PAYMENT_PLANS[sub_status['plan']]['name']}\n♾️ Unlimited\n\n"
+        else:
+            pricing_text += f"✅ <b>Active:</b> {PAYMENT_PLANS[sub_status['plan']]['name']}\n🔢 {sub_status['searches_left']} left\n\n"
+    else:
+        pricing_text += "❌ <b>No active subscription</b>\n\n"
+    
+    pricing_text += "━━━━━━━━━━━━━━━━━━━━\n\n"
+    keyboard = []
+    for key, plan in PAYMENT_PLANS.items():
+        pricing_text += f"{plan['name']}\n💵 <b>${plan['price']}</b> / {plan['duration_days']} days\n📊 {plan['description']}\n\n"
+        keyboard.append([InlineKeyboardButton(f"Buy {plan['name']} - ${plan['price']}", callback_data=f'buy_{key}')])
+    
+    pricing_text += "━━━━━━━━━━━━━━━━━━━━\n💳 <b>Crypto Payments via Plisio</b>\n• BTC, ETH, LTC, USDT\n"
+    keyboard.append([InlineKeyboardButton("🔙 Back", callback_data='back_to_main')])
+    
+    if is_callback:
+        await query.edit_message_text(pricing_text, parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+    else:
+        await update_or_query.message.reply_text(pricing_text, parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Start command"""
+    user_id = update.effective_user.id
+    discover_all_tables()
+    sub_status = check_user_subscription(user_id)
+    
+    if user_id not in user_search_db:
+        user_search_db[user_id] = 'all'
+    user_getcontact_mode[user_id] = False
+    
+    keyboard = []
+    for country, tables in sorted(COUNTRY_GROUPS.items()):
+        if country == 'other':
+            continue
+        total_rows = sum(TABLE_CACHE[t]['row_count'] for t in tables if t in TABLE_CACHE)
+        keyboard.append([InlineKeyboardButton(f"{country.upper()} ({total_rows:,})", callback_data=f'country_{country}')])
+    
+    keyboard.append([InlineKeyboardButton("🌎 Search ALL", callback_data='country_all')])
+    keyboard.append([InlineKeyboardButton("📞 GetContact", callback_data='getcontact_mode')])
+    
+    if sub_status['active']:
+        if sub_status.get('unlimited'):
+            sub_text = f"✅ {PAYMENT_PLANS[sub_status['plan']]['name']}"
+        else:
+            sub_text = f"✅ {sub_status['searches_left']} searches"
+        keyboard.append([InlineKeyboardButton(sub_text, callback_data='pricing')])
+    else:
+        keyboard.append([InlineKeyboardButton("💰 Subscribe", callback_data='pricing')])
+    
+    keyboard.append([InlineKeyboardButton("🔄 Refresh", callback_data='refresh'), InlineKeyboardButton("📊 Status", callback_data='status')])
+    
+    total_tables = len(TABLE_CACHE)
+    total_records = sum(t['row_count'] for t in TABLE_CACHE.values())
+    
+    if sub_status['active']:
+        if sub_status.get('unlimited'):
+            sub_info = f"✅ <b>Plan:</b> {PAYMENT_PLANS[sub_status['plan']]['name']} (Unlimited)"
+        else:
+            sub_info = f"✅ <b>Searches:</b> {sub_status['searches_left']} left"
+    else:
+        sub_info = "❌ <b>No subscription</b>"
+    
+    welcome_text = f"""
+🧠 <b>Ultra Smart Search Bot</b>
+
+📊 {total_tables} tables | {total_records:,} records
+{sub_info}
+
+<b>Select country to search:</b>
+    """
+    
+    await update.message.reply_text(welcome_text, parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Button handler"""
+    query = update.callback_query
+    await query.answer()
+    user_id = update.effective_user.id
+    
+    if query.data == 'pricing':
+        await show_pricing(query, context)
+    elif query.data.startswith('buy_'):
+        plan_key = query.data.replace('buy_', '')
+        if plan_key not in PAYMENT_PLANS:
+            await query.edit_message_text("❌ Invalid plan")
+            return
+        plan = PAYMENT_PLANS[plan_key]
+        await query.edit_message_text("⏳ Creating invoice...")
+        invoice_result = create_plisio_invoice(user_id, plan_key, plan['price'])
+        
+        if invoice_result.get('success'):
+            user_pending_payments[user_id] = {'order_id': invoice_result['order_id'], 'plan': plan_key, 'txn_id': invoice_result['txn_id']}
+            
+            # Check if demo mode
+            if invoice_result.get('demo'):
+                payment_text = f"💳 <b>DEMO Payment (Test Mode)</b>\n\n📦 {plan['name']}\n💵 ${plan['price']} USD\n\n⚠️ <b>Demo Mode Active</b>\nReal payments disabled. Click button below to simulate payment approval."
+                keyboard = [
+                    [InlineKeyboardButton("✅ Approve Demo Payment", callback_data=f'approve_demo_{plan_key}')],
+                    [InlineKeyboardButton("🔙 Back", callback_data='pricing')]
+                ]
+            else:
+                payment_text = f"💳 <b>Payment Invoice</b>\n\n📦 {plan['name']}\n💵 ${plan['price']} USD\n\n🔗 <b>Click to pay with crypto:</b>"
+                keyboard = [
+                    [InlineKeyboardButton("💳 Pay Now", url=invoice_result['invoice_url'])],
+                    [InlineKeyboardButton("🔙 Back", callback_data='pricing')]
+                ]
+            
+            await query.edit_message_text(payment_text, parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+        else:
+            await query.edit_message_text(f"❌ Error: {invoice_result.get('error')}", parse_mode='HTML')
+    elif query.data.startswith('approve_demo_'):
+        # Demo payment approval
+        plan_key = query.data.replace('approve_demo_', '')
+        if plan_key not in PAYMENT_PLANS:
+            await query.edit_message_text("❌ Invalid plan")
+            return
+        
+        plan = PAYMENT_PLANS[plan_key]
+        
+        # Activate subscription (demo)
+        expiry = time.time() + (plan['duration_days'] * 24 * 60 * 60)
+        user_subscriptions[user_id] = {
+            'plan': plan_key,
+            'searches_left': plan['searches'],
+            'expires': expiry,
+            'demo': True
+        }
+        
+        success_text = f"""
+✅ <b>Demo Payment Approved!</b>
+
+📦 <b>Plan:</b> {plan['name']}
+🔢 <b>Searches:</b> {'Unlimited' if plan['searches'] == -1 else plan['searches']}
+⏰ <b>Valid:</b> {plan['duration_days']} days
+
+⚠️ <b>This is a demo subscription</b>
+For real payments, disable demo_mode in config and add Plisio API key.
+
+You can now use /start to search!
+        """
+        
+        keyboard = [[InlineKeyboardButton("🔍 Start Searching", callback_data='back_to_main')]]
+        await query.edit_message_text(success_text, parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+    
+    elif query.data.startswith('country_'):
+        country = query.data.replace('country_', '')
+        user_search_db[user_id] = country
+        user_getcontact_mode[user_id] = False
+        await query.edit_message_text(f"✅ <b>{country.upper()}</b>\n\nStart searching!", parse_mode='HTML')
+    elif query.data == 'getcontact_mode':
+        user_getcontact_mode[user_id] = True
+        keyboard = [[InlineKeyboardButton("🔙 Back", callback_data='back_to_main')]]
+        await query.edit_message_text("📞 <b>GetContact Mode</b>\n\nSend phone number", parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+    elif query.data == 'back_to_main':
+        class FakeUpdate:
+            def __init__(self, cq):
+                self.callback_query = cq
+                self.message = cq.message
+                self.effective_user = cq.from_user
+        await start(FakeUpdate(query), context)
+    elif query.data == 'refresh':
+        await query.edit_message_text("🔄 Refreshing...")
+        discover_all_tables()
+        await start(FakeUpdate(query), context)
+    elif query.data == 'status':
+        sub_status = check_user_subscription(user_id)
+        status_text = "<b>📊 Status</b>\n\n"
+        if sub_status['active']:
+            if sub_status.get('unlimited'):
+                status_text += f"✅ {PAYMENT_PLANS[sub_status['plan']]['name']}\n♾️ Unlimited\n\n"
+            else:
+                status_text += f"✅ {PAYMENT_PLANS[sub_status['plan']]['name']}\n🔢 {sub_status['searches_left']} left\n\n"
+        else:
+            status_text += "❌ No subscription\n\n"
+        status_text += "━━━━━━━━━━━━━━\n\n"
+        for country, tables in sorted(COUNTRY_GROUPS.items()):
+            if country == 'other':
+                continue
+            total = sum(TABLE_CACHE[t]['row_count'] for t in tables if t in TABLE_CACHE)
+            status_text += f"<b>{country.upper()}:</b> {len(tables)} tables, {total:,} records\n"
+        await query.edit_message_text(status_text, parse_mode='HTML')
+
+async def handle_getcontact_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, phone_number: str):
+    """GetContact lookup"""
+    await update.message.reply_text(f"📞 Looking up: {phone_number}\n⏳ Querying...", parse_mode='HTML')
+    gc_data = get_contact_info(phone_number)
+    
+    if 'error' in gc_data:
+        keyboard = [[InlineKeyboardButton("🔙 Back", callback_data='back_to_main')]]
+        await update.message.reply_text(f"❌ {gc_data['error']}", parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+    
+    json_str = json.dumps(gc_data, indent=2, ensure_ascii=False)
+    keyboard = [[InlineKeyboardButton("🔙 Back", callback_data='back_to_main')]]
+    await update.message.reply_text(f"📞 <b>Result</b>\n\n<pre>{json_str}</pre>", parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Search handler"""
+    query_text = update.message.text.strip()
+    user_id = update.effective_user.id
+    
+    if not query_text:
+        await update.message.reply_text("❌ Enter search term")
+        return
+    
+    if user_getcontact_mode.get(user_id, False):
+        await handle_getcontact_lookup(update, context, query_text)
+        return
+    
+    sub_status = check_user_subscription(user_id)
+    if not sub_status['active']:
+        keyboard = [[InlineKeyboardButton("💰 Subscribe", callback_data='pricing')]]
+        await update.message.reply_text("❌ <b>No subscription</b>\n\nSubscribe to search", parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+    
+    if not sub_status.get('unlimited') and sub_status.get('searches_left', 0) <= 0:
+        keyboard = [[InlineKeyboardButton("💰 Renew", callback_data='pricing')]]
+        await update.message.reply_text("❌ <b>No searches left</b>\n\nRenew subscription", parse_mode='HTML', reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+    
+    user_last_search[user_id] = query_text
+    search_mode = user_search_db.get(user_id, 'all')
+    await update.message.reply_text(f"🔍 Searching {search_mode.upper()}...")
+    
+    search_tables = list(TABLE_CACHE.keys()) if search_mode == 'all' else COUNTRY_GROUPS.get(search_mode, [])
+    if not search_tables:
+        await update.message.reply_text("❌ No tables")
+        return
+    
+    all_results = []
+    client = get_client()
+    try:
+        for table in search_tables:
+            try:
+                sql = build_smart_query(table, query_text, limit=None)
+                if sql:
+                    results = client.query(sql)
+                    for result in results.result_rows:
+                        all_results.append({'table': table, 'data': result})
+            except Exception as e:
+                print(f"Error {table}: {e}")
+        
+        if not all_results:
+            await update.message.reply_text(f"❌ No results in {search_mode.upper()}")
+            return
+        
+        use_search_credit(user_id)
+        sub_status = check_user_subscription(user_id)
+        
+        total = len(all_results)
+        display = all_results[:10]
+        searches_info = "♾️" if sub_status.get('unlimited') else f"{sub_status.get('searches_left', 0)}"
+        
+        await update.message.reply_text(f"✅ Found <b>{total:,}</b>\n📊 Showing <b>{len(display)}</b>\n🔢 Searches: <b>{searches_info}</b>", parse_mode='HTML')
+        
+        for i, item in enumerate(display, 1):
+            formatted = format_smart_result(item['table'], item['data'], i)
+            await update.message.reply_text(formatted, parse_mode='HTML')
+        
+        await update.message.reply_text(f"✅ <b>Complete</b>\n\n📊 Total: <b>{total:,}</b>", parse_mode='HTML')
+    except Exception as e:
+        await update.message.reply_text(f"❌ Error: {str(e)}")
+    finally:
+        client.close()
+
+def main():
+    """Main"""
+    print("=" * 80)
+    print("🧠 Ultra Smart Search Bot + Plisio Payments")
+    print("=" * 80)
+    discover_all_tables()
+    print("\n💰 Plans:")
+    for key, plan in PAYMENT_PLANS.items():
+        print(f"   {plan['name']}: ${plan['price']} - {plan['description']}")
+    print("\n" + "=" * 80)
+    print("✅ Bot ONLINE!")
+    print("=" * 80)
+    
+    app = Application.builder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
+    
+    print("\n⏳ Waiting for messages...\n")
+    app.run_polling()
+
+if __name__ == '__main__':
+    main()
