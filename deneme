@@ -344,7 +344,7 @@ def build_smart_query(table_name, query_text, limit=None):
     elif is_phone and categorized['phone_cols']:
         phone = clean_phone_number(query_text)
         for col in categorized['phone_cols']:
-            conditions.append(f"`{col}` LIKE '%{phone}%')")
+            conditions.append(f"`{col}` LIKE '%{phone}%'")
     else:
         parts = query_text.split()
         if len(parts) >= 2 and len(categorized['name_cols']) >= 2:
